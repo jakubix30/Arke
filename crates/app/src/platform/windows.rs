@@ -2944,16 +2944,45 @@ pub(crate) fn read_shortcut(path: &Path) -> Option<(PathBuf, bool)> {
     // SAFETY: a plain call on a valid object; path_w is NUL-terminated and outlives the call.
     unsafe { file.Load(PCWSTR(path_w.as_ptr()), STGM_READ) }.ok()?;
     // SAFETY: a plain call on a valid link; buf and data are valid for the call.
-    unsafe { link.GetPath(&mut buf, &raw mut data, 0) }.ok()?;
-    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    if len == 0 {
+    if unsafe { link.GetPath(&mut buf, &raw mut data, 0) }.is_ok() {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        if len > 0 {
+            let target = PathBuf::from(String::from_utf16_lossy(&buf[..len]));
+            return Some((
+                target,
+                data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0,
+            ));
+        }
+    }
+    // Shortcuts to a UNC server root (e.g. `\\server`) have no filesystem path in GetPath;
+    // their target is stored only as a shell IDList.
+    read_shortcut_idlist(&link)
+}
+
+fn read_shortcut_idlist(link: &windows::Win32::UI::Shell::IShellLinkW) -> Option<(PathBuf, bool)> {
+    use windows::Win32::UI::Shell::{SHGetNameFromIDList, SIGDN_DESKTOPABSOLUTEPARSING};
+    // SAFETY: `link` is a valid IShellLinkW; `GetIDList` returns a CoTaskMem-allocated PIDL
+    // freed below.
+    let pidl = unsafe { link.GetIDList() }.ok()?;
+    if pidl.is_null() {
         return None;
     }
-    let target = PathBuf::from(String::from_utf16_lossy(&buf[..len]));
-    Some((
-        target,
-        data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0,
-    ))
+    // SAFETY: `pidl` is valid until freed below; `SHGetNameFromIDList` returns a
+    // CoTaskMem-allocated NUL-terminated string freed below.
+    let pwstr = unsafe { SHGetNameFromIDList(pidl, SIGDN_DESKTOPABSOLUTEPARSING) };
+    // SAFETY: `pidl` was allocated by `GetIDList` with the COM task allocator.
+    unsafe { CoTaskMemFree(Some(pidl.cast())) };
+    let pwstr = pwstr.ok()?;
+    // SAFETY: `pwstr` is NUL-terminated and not yet freed.
+    let name = unsafe { pwstr.to_string() }.ok();
+    // SAFETY: `pwstr` was allocated by `SHGetNameFromIDList` with the COM task allocator.
+    unsafe { CoTaskMemFree(Some(pwstr.0.cast())) };
+    let name = name?;
+    if name.starts_with(r"\\") && !name.starts_with(r"\\?\") {
+        Some((PathBuf::from(name), true))
+    } else {
+        None
+    }
 }
 
 /// Reads Windows Explorer's "Network locations" (`FOLDERID_NetHood`).
@@ -3123,6 +3152,55 @@ mod network_shortcut_tests {
                 remote: true,
                 space: None,
             }
+        );
+    }
+
+    #[test]
+    fn read_shortcut_skips_virtual_non_unc_idlist() {
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
+        use windows::Win32::UI::Shell::{
+            FOLDERID_ComputerFolder, IShellLinkW, SHGetKnownFolderIDList, ShellLink,
+        };
+        use windows::core::Interface;
+
+        let dir = tempfile::tempdir().unwrap();
+        let lnk = dir.path().join("this_pc.lnk");
+        let _com = crate::platform::windows::fileops::Com::init().unwrap();
+        let pidl = unsafe { SHGetKnownFolderIDList(&FOLDERID_ComputerFolder, 0, None) }.unwrap();
+        let link: IShellLinkW =
+            unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }.unwrap();
+        unsafe { link.SetIDList(pidl) }.unwrap();
+        unsafe { CoTaskMemFree(Some(pidl.cast())) };
+        let file: IPersistFile = link.cast().unwrap();
+        let lnk_w = wide(lnk.as_os_str());
+        unsafe { file.Save(PCWSTR(lnk_w.as_ptr()), true) }.unwrap();
+
+        assert_eq!(read_shortcut(&lnk), None);
+    }
+
+    #[test]
+    fn read_shortcut_reads_unc_server_root_idlist() {
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
+        use windows::Win32::UI::Shell::{IShellLinkW, SHSimpleIDListFromPath, ShellLink};
+        use windows::core::Interface;
+
+        let dir = tempfile::tempdir().unwrap();
+        let lnk = dir.path().join("server.lnk");
+        let _com = crate::platform::windows::fileops::Com::init().unwrap();
+        let target_w = wide(std::ffi::OsStr::new(r"\\192.0.2.1"));
+        let pidl = unsafe { SHSimpleIDListFromPath(PCWSTR(target_w.as_ptr())) };
+        assert!(!pidl.is_null());
+        let link: IShellLinkW =
+            unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }.unwrap();
+        unsafe { link.SetIDList(pidl) }.unwrap();
+        unsafe { CoTaskMemFree(Some(pidl.cast())) };
+        let file: IPersistFile = link.cast().unwrap();
+        let lnk_w = wide(lnk.as_os_str());
+        unsafe { file.Save(PCWSTR(lnk_w.as_ptr()), true) }.unwrap();
+
+        assert_eq!(
+            read_shortcut(&lnk),
+            Some((PathBuf::from(r"\\192.0.2.1"), true))
         );
     }
 }

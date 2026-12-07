@@ -695,18 +695,28 @@ fn has_subfolder(fs: &dyn arke_core::Fs, dir: &Path) -> bool {
 /// checked when `local`: network paths can be slow). Runs on a background thread.
 fn list_subfolders(
     fs: &dyn arke_core::Fs,
+    probe: Option<&dyn arke_core::net::NetProbe>,
     dir: &Path,
     local: bool,
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let mut dirs: Vec<PathBuf> = match fs.read_dir(dir) {
-        Ok(iter) => iter
-            .filter_map(Result::ok)
-            .filter(|e| e.is_dir_like() && !e.is_hidden())
-            .map(|e| arke_core::remote::canonical(dir.join(&*e.name)))
-            .take(TREE_MAX_CHILDREN)
-            .collect(),
-        Err(_) => Vec::new(),
-    };
+    let entries: Vec<arke_core::Entry> =
+        if let Some((probe, server)) = probe.zip(arke_core::net::share_server(dir)) {
+            probe
+                .shares(server)
+                .map(|shares| arke_core::net::share_entries(&shares))
+                .unwrap_or_default()
+        } else {
+            match fs.read_dir(dir) {
+                Ok(iter) => iter.filter_map(Result::ok).collect(),
+                Err(_) => Vec::new(),
+            }
+        };
+    let mut dirs: Vec<PathBuf> = entries
+        .into_iter()
+        .filter(|e| e.is_dir_like() && !e.is_hidden())
+        .map(|e| arke_core::remote::canonical(dir.join(&*e.name)))
+        .take(TREE_MAX_CHILDREN)
+        .collect();
     // Same case-insensitive natural order as the file list.
     dirs.sort_by(|a, b| {
         arke_core::sort::natural_cmp(
@@ -895,7 +905,8 @@ impl Workspace {
             .name("tree".into())
             .spawn(move || {
                 let local = shell.is_local_disk(&dir);
-                let _ = tx.send(list_subfolders(fs.as_ref(), &dir, local));
+                let probe = shell.net_probe();
+                let _ = tx.send(list_subfolders(fs.as_ref(), probe.as_deref(), &dir, local));
             });
         if spawned.is_err() {
             return;
@@ -961,7 +972,9 @@ impl Workspace {
                         return;
                     }
                     let local = shell.is_local_disk(&dir);
-                    let (dirs, leaves) = list_subfolders(fs.as_ref(), &dir, local);
+                    let probe = shell.net_probe();
+                    let (dirs, leaves) =
+                        list_subfolders(fs.as_ref(), probe.as_deref(), &dir, local);
                     if tx.send((dir, dirs, leaves)).is_err() {
                         return;
                     }
@@ -1181,5 +1194,47 @@ mod tests {
             [r"Z:\", r"Z:\docs"]
         );
         assert!(follow_chain(&places, Path::new(r"\nas\docs\a"), false).is_empty());
+    }
+
+    #[test]
+    fn list_subfolders_lists_shares_for_server_root() {
+        struct Probe;
+        impl arke_core::net::NetProbe for Probe {
+            fn unc(&self, _path: &Path) -> Option<PathBuf> {
+                None
+            }
+            fn reach(&self, _server: &str) -> arke_core::net::Reach {
+                arke_core::net::Reach::Up
+            }
+            fn shares(&self, server: &str) -> std::io::Result<Vec<arke_core::net::Share>> {
+                assert_eq!(server, "nas");
+                Ok(vec![
+                    arke_core::net::Share {
+                        name: "Media".into(),
+                        kind: arke_core::net::STYPE_DISKTREE,
+                    },
+                    arke_core::net::Share {
+                        name: "IPC$".into(),
+                        kind: 0x8000_0003,
+                    },
+                    arke_core::net::Share {
+                        name: "Docs".into(),
+                        kind: arke_core::net::STYPE_DISKTREE,
+                    },
+                    arke_core::net::Share {
+                        name: "C$".into(),
+                        kind: 0x8000_0000,
+                    },
+                ])
+            }
+        }
+
+        let fs = arke_core::fake::FakeFs::new();
+        let (dirs, leaves) = list_subfolders(fs.as_ref(), Some(&Probe), Path::new(r"\\nas"), false);
+        assert_eq!(
+            dirs,
+            vec![PathBuf::from(r"\\nas\Docs"), PathBuf::from(r"\\nas\Media")]
+        );
+        assert!(leaves.is_empty());
     }
 }
