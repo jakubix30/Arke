@@ -50,7 +50,7 @@ fn list_tail() -> gpui::Pixels {
 
 /// Number of blank trailing items of height `item` that make up [`list_tail()`]. The row callbacks
 /// draw nothing for indexes past the real items, so these are just empty space.
-fn tail_items(item: Pixels) -> usize {
+pub(in crate::explorer) fn tail_items(item: Pixels) -> usize {
     if item <= px(0.) {
         return 0;
     }

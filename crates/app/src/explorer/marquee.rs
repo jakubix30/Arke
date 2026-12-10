@@ -331,6 +331,21 @@ impl Explorer {
         }
     }
 
+    /// Actual row/slot height used by `uniform_list`, which snaps item heights to device pixels.
+    fn uniform_item_height(&self, count: usize, fallback: Pixels) -> Pixels {
+        let total = count + super::view::list::tail_items(fallback);
+        if total == 0 {
+            return fallback;
+        }
+        self.scroll
+            .0
+            .borrow()
+            .last_item_size
+            .map(|s| s.contents.height / total as f32)
+            .filter(|&h| h > px(0.))
+            .unwrap_or(fallback)
+    }
+
     /// Tiles the box (`area`, list content coordinates) reaches into, of `len` items.
     fn marquee_tiles(&self, area: Bounds<Pixels>, len: usize) -> Vec<usize> {
         let (x0, x1, y0, y1) = (area.left(), area.right(), area.top(), area.bottom());
@@ -338,14 +353,13 @@ impl Explorer {
         let top = theme::s_4();
         let left = self.measured.grid_left;
         let tile = self.tile();
-        let row = |y: Pixels| ((y - top) / tile.h).floor();
         let col = |x: Pixels| ((x - left) / tile.w).floor();
-        let (r0, r1) = (row(y0).max(0.), row(y1));
         let (c0, c1) = (col(x0).max(0.), col(x1).min((cols - 1) as f32));
         let mut hits: Vec<usize> = Vec::new();
         // Grouped grid works per cell: find the cell rows that overlap the box.
         if let Some(groups) = self.grid_groups() {
-            let slot_h = super::groups::slot_height(tile.h);
+            let slot_h =
+                self.uniform_item_height(groups.slots.len(), super::groups::slot_height(tile.h));
             let slot = |y: Pixels| ((y - top) / slot_h).floor().max(0.);
             let (s0, s1) = (slot(y0) as usize, slot(y1) as usize);
             if c1 >= c0 {
@@ -356,12 +370,17 @@ impl Explorer {
                     );
                 }
             }
-        } else if r1 >= r0 && c1 >= c0 {
-            for r in (r0 as usize)..=(r1 as usize) {
-                for c in (c0 as usize)..=(c1 as usize) {
-                    let ix = r * cols + c;
-                    if ix < len {
-                        hits.push(ix);
+        } else {
+            let row_h = self.uniform_item_height(len.div_ceil(cols), tile.h);
+            let row = |y: Pixels| ((y - top) / row_h).floor();
+            let (r0, r1) = (row(y0).max(0.), row(y1));
+            if r1 >= r0 && c1 >= c0 {
+                for r in (r0 as usize)..=(r1 as usize) {
+                    for c in (c0 as usize)..=(c1 as usize) {
+                        let ix = r * cols + c;
+                        if ix < len {
+                            hits.push(ix);
+                        }
                     }
                 }
             }
